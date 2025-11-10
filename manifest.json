@@ -1,0 +1,12 @@
+{
+	"id": "obsinotion-sync",
+	"name": "ObsiNotion Sync",
+	"version": "0.1.0",
+	"minAppVersion": "0.15.0",
+	"description": "Bidirectional synchronization between Obsidian markdown files and Notion database pages",
+	"author": "Andrew Slifkin",
+	"authorUrl": "",
+	"fundingUrl": "",
+	"isDesktopOnly": false
+}
+
