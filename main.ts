@@ -76,6 +76,7 @@ export default class ObsidianNotionSyncPlugin extends Plugin {
 			window.clearInterval(this.syncInterval);
 		}
 		this.syncManager?.cleanup();
+		this.obsidianService?.cleanup();
 	}
 
 	async loadSettings() {
@@ -84,13 +85,19 @@ export default class ObsidianNotionSyncPlugin extends Plugin {
 
 	async saveSettings() {
 		await this.saveData(this.settings);
-		
+
 		// Reinitialize services if token changed
-		if (this.settings.notionToken && !this.notionService) {
-			this.notionService = new NotionService(this.settings.notionToken);
-			this.syncManager?.updateNotionService(this.notionService);
-			this.startAutoSync();
-		} else if (!this.settings.notionToken && this.notionService) {
+		if (this.settings.notionToken) {
+			// Create or update the Notion service when token is present
+			if (!this.notionService) {
+				this.notionService = new NotionService(this.settings.notionToken);
+				this.syncManager?.updateNotionService(this.notionService);
+				this.startAutoSync();
+			} else {
+				// Token value may have changed — update the existing client
+				this.notionService.updateToken(this.settings.notionToken);
+			}
+		} else if (this.notionService) {
 			this.notionService = undefined;
 			this.syncManager?.updateNotionService(undefined);
 			this.stopAutoSync();

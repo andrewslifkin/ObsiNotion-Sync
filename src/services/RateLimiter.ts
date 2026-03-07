@@ -2,13 +2,15 @@ export class RateLimiter {
 	private requests: number[] = [];
 	private maxRequests: number;
 	private windowMs: number;
+	private maxRetries: number;
 
-	constructor(options: { requests: number; per: number }) {
+	constructor(options: { requests: number; per: number; maxRetries?: number }) {
 		this.maxRequests = options.requests;
 		this.windowMs = options.per;
+		this.maxRetries = options.maxRetries ?? 5;
 	}
 
-	async execute<T>(fn: () => Promise<T>): Promise<T> {
+	async execute<T>(fn: () => Promise<T>, attempt: number = 0): Promise<T> {
 		await this.waitIfNeeded();
 
 		try {
@@ -16,9 +18,9 @@ export class RateLimiter {
 			this.recordRequest();
 			return result;
 		} catch (error: any) {
-			if (error.code === 'rate_limited' || error.status === 429) {
-				await this.handleRateLimit(error);
-				return this.execute(fn); // Retry
+			if ((error.code === 'rate_limited' || error.status === 429) && attempt < this.maxRetries) {
+				await this.handleRateLimit(error, attempt);
+				return this.execute(fn, attempt + 1);
 			}
 			throw error;
 		}
@@ -42,11 +44,12 @@ export class RateLimiter {
 		this.requests.push(Date.now());
 	}
 
-	private async handleRateLimit(error: any): Promise<void> {
-		// Check for retry-after header, default to 60 seconds if rate limited
-		const retryAfter = error.headers?.['retry-after'] || 60;
-		console.warn(`Rate limited, waiting ${retryAfter} seconds before retry...`);
-		await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
+	private async handleRateLimit(error: any, attempt: number): Promise<void> {
+		const retryAfterHeader = error.headers?.['retry-after'];
+		// Use Retry-After header if present, otherwise exponential backoff: 1s, 2s, 4s, 8s, 16s
+		const waitSeconds = retryAfterHeader ? Number(retryAfterHeader) : Math.pow(2, attempt);
+		console.warn(`Rate limited (attempt ${attempt + 1}/${this.maxRetries}), waiting ${waitSeconds}s before retry...`);
+		await new Promise(resolve => setTimeout(resolve, waitSeconds * 1000));
 	}
 }
 

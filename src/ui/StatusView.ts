@@ -6,6 +6,7 @@ export class StatusView extends ItemView {
 	plugin: ObsidianNotionSyncPlugin;
 	statusContainer: HTMLElement;
 	private refreshInterval?: number;
+	private currentRefreshMs: number = 30000;
 
 	static VIEW_TYPE = 'notion-sync-status';
 
@@ -34,33 +35,38 @@ export class StatusView extends ItemView {
 		this.statusContainer = container.createDiv('status-content');
 
 		await this.refreshStatus();
+		this.startRefreshLoop();
+	}
 
-		// Auto-refresh - more frequently during sync, otherwise every 30 seconds
-		const checkAndRefresh = async () => {
+	private startRefreshLoop(): void {
+		this.clearRefreshInterval();
+		this.currentRefreshMs = 30000;
+
+		const tick = async () => {
 			const status = await this.plugin.getSyncStatus();
 			await this.refreshStatus();
-			
-			// If syncing, refresh more frequently
-			if (status.isSyncing) {
-				if (this.refreshInterval) {
-					window.clearInterval(this.refreshInterval);
-				}
-				this.refreshInterval = window.setInterval(checkAndRefresh, 2000); // Every 2 seconds during sync
-			} else {
-				if (this.refreshInterval) {
-					window.clearInterval(this.refreshInterval);
-				}
-				this.refreshInterval = window.setInterval(checkAndRefresh, 30000); // Every 30 seconds normally
+
+			// Switch interval if sync state changed
+			const desiredMs = status.isSyncing ? 2000 : 30000;
+			if (desiredMs !== this.currentRefreshMs) {
+				this.currentRefreshMs = desiredMs;
+				this.clearRefreshInterval();
+				this.refreshInterval = window.setInterval(tick, desiredMs);
 			}
 		};
 
-		this.refreshInterval = window.setInterval(checkAndRefresh, 30000);
+		this.refreshInterval = window.setInterval(tick, this.currentRefreshMs);
+	}
+
+	private clearRefreshInterval(): void {
+		if (this.refreshInterval) {
+			window.clearInterval(this.refreshInterval);
+			this.refreshInterval = undefined;
+		}
 	}
 
 	async onClose(): Promise<void> {
-		if (this.refreshInterval) {
-			window.clearInterval(this.refreshInterval);
-		}
+		this.clearRefreshInterval();
 	}
 
 	private createStatusHeader(container: HTMLElement): void {

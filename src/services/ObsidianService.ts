@@ -1,10 +1,11 @@
-import { App, TFile, MetadataCache } from 'obsidian';
+import { App, TFile, MetadataCache, EventRef } from 'obsidian';
 import { ObsidianPage } from '../types';
 import { SyncError, SyncErrorType } from '../types';
 
 export class ObsidianService {
 	private app: App;
 	private syncedPaths: Set<string> = new Set();
+	private eventRefs: EventRef[] = [];
 
 	constructor(app: App) {
 		this.app = app;
@@ -12,10 +13,19 @@ export class ObsidianService {
 	}
 
 	private setupFileWatchers(): void {
-		this.app.vault.on('create', this.handleFileCreate.bind(this));
-		this.app.vault.on('modify', this.handleFileModify.bind(this));
-		this.app.vault.on('delete', this.handleFileDelete.bind(this));
-		this.app.vault.on('rename', this.handleFileRename.bind(this));
+		this.eventRefs.push(
+			this.app.vault.on('create', this.handleFileCreate.bind(this)),
+			this.app.vault.on('modify', this.handleFileModify.bind(this)),
+			this.app.vault.on('delete', this.handleFileDelete.bind(this)),
+			this.app.vault.on('rename', this.handleFileRename.bind(this))
+		);
+	}
+
+	cleanup(): void {
+		for (const ref of this.eventRefs) {
+			this.app.vault.offref(ref);
+		}
+		this.eventRefs = [];
 	}
 
 	addSyncedPath(path: string): void {
