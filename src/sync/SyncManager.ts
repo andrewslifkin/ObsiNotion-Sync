@@ -28,12 +28,18 @@ export class SyncManager {
 	private obsidianService: ObsidianService;
 	private settings: PluginSettings;
 	private syncItems: Map<string, SyncItem> = new Map();
+	private syncItemsByObsidianPath: Map<string, SyncItem> = new Map();
+	private syncItemsByNotionId: Map<string, SyncItem> = new Map();
 	private isSyncing: boolean = false;
 	private recentActivity: ActivityItem[] = [];
 	private sequentialCounters: Map<string, number> = new Map(); // Keyed by databaseId
 	private syncProgress: { current: number; total: number } | undefined;
 	private syncStartTime: Date | null = null;
 	private lastSyncDuration: number | undefined;
+	private cachedNotionCounts: Map<string, number> = new Map();
+	private cachedObsidianCounts: Map<string, number> = new Map();
+	private lastCountsCacheTime: number = 0;
+	private static COUNTS_CACHE_TTL_MS = 30000; // 30 seconds
 
 	constructor(
 		app: App,
@@ -144,7 +150,8 @@ export class SyncManager {
 			}
 
 			await this.saveSyncItems();
-			
+			this.invalidateCountsCache();
+
 			// Calculate sync duration
 			if (this.syncStartTime) {
 				this.lastSyncDuration = Date.now() - this.syncStartTime.getTime();
@@ -211,7 +218,7 @@ export class SyncManager {
 							lastSync: new Date(0),
 							status: 'pending'
 						};
-						this.syncItems.set(newSyncItem.id, newSyncItem);
+						this.addSyncItem(newSyncItem);
 						changes.obsidianChanges.push({
 							syncItem: newSyncItem,
 							newContent: obsidianPage.content,
@@ -257,7 +264,7 @@ export class SyncManager {
 								lastSync: new Date(0),
 								status: 'pending'
 							};
-							this.syncItems.set(newSyncItem.id, newSyncItem);
+							this.addSyncItem(newSyncItem);
 							changes.notionChanges.push({
 								syncItem: newSyncItem,
 								newContent: this.notionService.blocksToMarkdown(notionPage.content),
@@ -444,7 +451,7 @@ export class SyncManager {
 						? `${mapping.obsidianFolder}/${fileName}`
 						: fileName;
 					await this.obsidianService.writeFile(filePath, content);
-					change.syncItem.obsidianPath = filePath;
+					this.updateSyncItemPath(change.syncItem, filePath);
 				}
 			}
 
@@ -468,11 +475,18 @@ export class SyncManager {
 		} else if (this.settings.conflictResolution === 'notion') {
 			await this.syncNotionToObsidian(conflict.notionVersion);
 		} else if (this.settings.conflictResolution === 'timestamp') {
-			// Use most recent
-			if (conflict.obsidianVersion.syncItem.lastSync > conflict.notionVersion.syncItem.lastSync) {
-				await this.syncObsidianToNotion(conflict.obsidianVersion);
-			} else {
-				await this.syncNotionToObsidian(conflict.notionVersion);
+			// Compare actual file modification times, not lastSync (which is the same for both sides)
+			try {
+				const obsidianPage = await this.obsidianService.readFile(conflict.syncItem.obsidianPath);
+				const notionPage = await this.notionService!.getPage(conflict.syncItem.notionPageId);
+				if (obsidianPage.lastModified > notionPage.lastModified) {
+					await this.syncObsidianToNotion(conflict.obsidianVersion);
+				} else {
+					await this.syncNotionToObsidian(conflict.notionVersion);
+				}
+			} catch (error: any) {
+				// If we can't determine timestamps, leave as conflict
+				console.warn('Could not resolve timestamp conflict, leaving unresolved:', error.message);
 			}
 		}
 		// If 'ask', leave it as conflict for user to resolve manually
@@ -514,7 +528,7 @@ export class SyncManager {
 							lastSync: new Date(0),
 							status: 'pending'
 						};
-						this.syncItems.set(newSyncItem.id, newSyncItem);
+						this.addSyncItem(newSyncItem);
 						syncItemsCreated++;
 					} else {
 						// Update existing sync item if it's missing databaseId or mapping info
@@ -617,22 +631,33 @@ export class SyncManager {
 		return null;
 	}
 
-	private getSyncItemByObsidianPath(path: string): SyncItem | undefined {
-		for (const syncItem of this.syncItems.values()) {
-			if (syncItem.obsidianPath === path) {
-				return syncItem;
-			}
+	private addSyncItem(item: SyncItem): void {
+		this.syncItems.set(item.id, item);
+		if (item.obsidianPath) {
+			this.syncItemsByObsidianPath.set(item.obsidianPath, item);
 		}
-		return undefined;
+		if (item.notionPageId) {
+			this.syncItemsByNotionId.set(item.notionPageId, item);
+		}
+	}
+
+	private updateSyncItemPath(item: SyncItem, newObsidianPath: string): void {
+		// Remove old index entry
+		if (item.obsidianPath) {
+			this.syncItemsByObsidianPath.delete(item.obsidianPath);
+		}
+		item.obsidianPath = newObsidianPath;
+		if (newObsidianPath) {
+			this.syncItemsByObsidianPath.set(newObsidianPath, item);
+		}
+	}
+
+	private getSyncItemByObsidianPath(path: string): SyncItem | undefined {
+		return this.syncItemsByObsidianPath.get(path);
 	}
 
 	private getSyncItemByNotionId(notionPageId: string): SyncItem | undefined {
-		for (const syncItem of this.syncItems.values()) {
-			if (syncItem.notionPageId === notionPageId) {
-				return syncItem;
-			}
-		}
-		return undefined;
+		return this.syncItemsByNotionId.get(notionPageId);
 	}
 
 	private generateId(): string {
@@ -644,14 +669,18 @@ export class SyncManager {
 			const data = await this.app.vault.adapter.read('.obsidian/notion-sync-items.json');
 			const items: SyncItem[] = JSON.parse(data);
 			this.syncItems.clear();
+			this.syncItemsByObsidianPath.clear();
+			this.syncItemsByNotionId.clear();
 			for (const item of items) {
 				// Convert date strings back to Date objects
 				item.lastSync = new Date(item.lastSync);
-				this.syncItems.set(item.id, item);
+				this.addSyncItem(item);
 			}
 		} catch (error) {
 			// File doesn't exist yet, start with empty map
 			this.syncItems.clear();
+			this.syncItemsByObsidianPath.clear();
+			this.syncItemsByNotionId.clear();
 		}
 	}
 
@@ -705,43 +734,56 @@ export class SyncManager {
 		};
 	}
 
-	private async getNotionPageCounts(): Promise<Map<string, number>> {
-		const counts = new Map<string, number>();
-		
-		if (!this.notionService) {
-			return counts;
+	private invalidateCountsCache(): void {
+		this.lastCountsCacheTime = 0;
+	}
+
+	private async refreshCountsIfStale(): Promise<void> {
+		const now = Date.now();
+		if (now - this.lastCountsCacheTime < SyncManager.COUNTS_CACHE_TTL_MS) {
+			return; // Cache is still fresh
 		}
 
-		for (const mapping of this.settings.databaseMappings) {
-			try {
-				// For counting, we don't need to sort - query without sort field to avoid errors
-				const pages = await this.notionService.queryDatabase(mapping.databaseId);
-				counts.set(mapping.databaseId, pages.length);
-			} catch (error: any) {
-				// If we can't query, set count to 0 or use cached value
-				console.warn(`Failed to get count for database ${mapping.databaseId}:`, error);
-				counts.set(mapping.databaseId, 0);
+		// Refresh Notion counts
+		if (this.notionService) {
+			for (const mapping of this.settings.databaseMappings) {
+				try {
+					const pages = await this.notionService.queryDatabase(mapping.databaseId);
+					this.cachedNotionCounts.set(mapping.databaseId, pages.length);
+				} catch (error: any) {
+					console.warn(`Failed to get count for database ${mapping.databaseId}:`, error);
+					// Keep existing cached value if available, otherwise set 0
+					if (!this.cachedNotionCounts.has(mapping.databaseId)) {
+						this.cachedNotionCounts.set(mapping.databaseId, 0);
+					}
+				}
 			}
 		}
 
-		return counts;
-	}
-
-	private async getObsidianFileCounts(): Promise<Map<string, number>> {
-		const counts = new Map<string, number>();
-
+		// Refresh Obsidian counts
 		for (const mapping of this.settings.databaseMappings) {
 			try {
 				const files = await this.obsidianService.scanFiles(mapping.obsidianFolder);
-				counts.set(mapping.obsidianFolder || '(root)', files.length);
+				this.cachedObsidianCounts.set(mapping.obsidianFolder || '(root)', files.length);
 			} catch (error: any) {
-				// If folder doesn't exist or can't be scanned, set count to 0
 				console.warn(`Failed to get count for folder ${mapping.obsidianFolder}:`, error);
-				counts.set(mapping.obsidianFolder || '(root)', 0);
+				if (!this.cachedObsidianCounts.has(mapping.obsidianFolder || '(root)')) {
+					this.cachedObsidianCounts.set(mapping.obsidianFolder || '(root)', 0);
+				}
 			}
 		}
 
-		return counts;
+		this.lastCountsCacheTime = now;
+	}
+
+	private async getNotionPageCounts(): Promise<Map<string, number>> {
+		await this.refreshCountsIfStale();
+		return new Map(this.cachedNotionCounts);
+	}
+
+	private async getObsidianFileCounts(): Promise<Map<string, number>> {
+		await this.refreshCountsIfStale();
+		return new Map(this.cachedObsidianCounts);
 	}
 
 	private getLastSyncTime(): Date | null {

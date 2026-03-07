@@ -225,134 +225,103 @@ export class NotionService {
 			throw new SyncError(SyncErrorType.AUTH_ERROR, 'Notion client not initialized');
 		}
 
-		return await this.rateLimiter.execute(async () => {
-			try {
-				const allPages: NotionPage[] = [];
-				let cursor: string | undefined = undefined;
-				let hasMore = true;
+		try {
+			return await this.paginateDatabase(databaseId, modifiedField);
+		} catch (error: any) {
+			// Log detailed error information for debugging
+			console.error('Error querying Notion database:', {
+				databaseId,
+				modifiedField,
+				status: error.status,
+				code: error.code,
+				message: error.message,
+				body: error.body
+			});
 
-				// Paginate through all results
-				while (hasMore) {
-					// If modifiedField is provided, try to sort by it; otherwise query without sort
-					const queryOptions: any = {
-						database_id: databaseId
-					};
-					
-					if (modifiedField) {
-						queryOptions.sorts = [{ property: modifiedField, direction: 'descending' }];
-					}
-
-					if (cursor) {
-						queryOptions.start_cursor = cursor;
-					}
-
-					const response = await this.client!.databases.query(queryOptions);
-					
-					// Transform pages without blocks (blocks will be fetched on-demand during sync)
-					const pages = response.results.map((page: any) => this.transformNotionPage({ ...page, blocks: [] }));
-					allPages.push(...pages);
-
-					// Check if there are more pages
-					hasMore = response.has_more || false;
-					cursor = response.next_cursor || undefined;
-				}
-
-				return allPages;
-			} catch (error: any) {
-				// Log detailed error information for debugging
-				console.error('Error querying Notion database:', {
-					databaseId,
-					modifiedField,
-					status: error.status,
-					code: error.code,
-					message: error.message,
-					body: error.body
-				});
-
-				// Handle specific error cases
-				if (error.status === 401) {
-					throw new SyncError(
-						SyncErrorType.AUTH_ERROR,
-						'Notion authentication failed: Invalid API token or insufficient permissions',
-						error
-					);
-				} else if (error.status === 403) {
-					throw new SyncError(
-						SyncErrorType.PERMISSION_ERROR,
-						'Permission denied: Integration needs to be connected to this database. Please share the database with your integration.',
-						error
-					);
-				} else if (error.status === 404) {
-					throw new SyncError(
-						SyncErrorType.DATA_ERROR,
-						`Database not found: Invalid database ID "${databaseId}" or integration lacks access`,
-						error
-					);
-				} else if (error.status === 429) {
-					throw new SyncError(SyncErrorType.NETWORK_ERROR, 'Rate limited: Too many requests', error);
-				}
-
-				// Check if error is related to invalid sort property
-				const errorMessage = error.message || error.body?.message || '';
-				const errorCode = error.code || '';
-				
-				if (
-					modifiedField && (
-						errorCode === 'validation_error' ||
-						errorMessage.toLowerCase().includes('property') ||
-						errorMessage.toLowerCase().includes('sort') ||
-						errorMessage.toLowerCase().includes('invalid')
-					)
-				) {
-					// Try querying without sort - the field might not exist
-					console.warn(`Sort field "${modifiedField}" not found, retrying without sort`);
-					try {
-						const allPages: NotionPage[] = [];
-						let cursor: string | undefined = undefined;
-						let hasMore = true;
-
-						// Paginate through all results without sort
-						while (hasMore) {
-							const queryOptions: any = {
-								database_id: databaseId
-							};
-
-							if (cursor) {
-								queryOptions.start_cursor = cursor;
-							}
-
-							const response = await this.client!.databases.query(queryOptions);
-							
-							// Transform pages without blocks (blocks will be fetched on-demand during sync)
-							const pages = response.results.map((page: any) => this.transformNotionPage({ ...page, blocks: [] }));
-							allPages.push(...pages);
-
-							// Check if there are more pages
-							hasMore = response.has_more || false;
-							cursor = response.next_cursor || undefined;
-						}
-
-						return allPages;
-					} catch (retryError: any) {
-						// If retry also fails, throw with more details
-						const retryMessage = retryError.message || retryError.body?.message || 'Unknown error';
-						throw new SyncError(
-							SyncErrorType.DATA_ERROR,
-							`Failed to query database: ${retryMessage}. Database ID: ${databaseId}`,
-							retryError
-						);
-					}
-				}
-
-				// For other errors, provide detailed message
-				const detailedMessage = errorMessage || errorCode || 'Unknown error';
+			// Handle specific error cases
+			if (error.status === 401) {
 				throw new SyncError(
-					SyncErrorType.DATA_ERROR,
-					`Failed to query database: ${detailedMessage}. Database ID: ${databaseId}`,
+					SyncErrorType.AUTH_ERROR,
+					'Notion authentication failed: Invalid API token or insufficient permissions',
 					error
 				);
+			} else if (error.status === 403) {
+				throw new SyncError(
+					SyncErrorType.PERMISSION_ERROR,
+					'Permission denied: Integration needs to be connected to this database. Please share the database with your integration.',
+					error
+				);
+			} else if (error.status === 404) {
+				throw new SyncError(
+					SyncErrorType.DATA_ERROR,
+					`Database not found: Invalid database ID "${databaseId}" or integration lacks access`,
+					error
+				);
+			} else if (error.status === 429) {
+				throw new SyncError(SyncErrorType.NETWORK_ERROR, 'Rate limited: Too many requests', error);
 			}
-		});
+
+			// Check if error is related to invalid sort property — retry without sort
+			const errorMessage = error.message || error.body?.message || '';
+			const errorCode = error.code || '';
+
+			if (
+				modifiedField && (
+					errorCode === 'validation_error' ||
+					errorMessage.toLowerCase().includes('property') ||
+					errorMessage.toLowerCase().includes('sort') ||
+					errorMessage.toLowerCase().includes('invalid')
+				)
+			) {
+				console.warn(`Sort field "${modifiedField}" not found, retrying without sort`);
+				try {
+					return await this.paginateDatabase(databaseId);
+				} catch (retryError: any) {
+					const retryMessage = retryError.message || retryError.body?.message || 'Unknown error';
+					throw new SyncError(
+						SyncErrorType.DATA_ERROR,
+						`Failed to query database: ${retryMessage}. Database ID: ${databaseId}`,
+						retryError
+					);
+				}
+			}
+
+			// For other errors, provide detailed message
+			const detailedMessage = errorMessage || errorCode || 'Unknown error';
+			throw new SyncError(
+				SyncErrorType.DATA_ERROR,
+				`Failed to query database: ${detailedMessage}. Database ID: ${databaseId}`,
+				error
+			);
+		}
+	}
+
+	private async paginateDatabase(databaseId: string, sortField?: string): Promise<NotionPage[]> {
+		const allPages: NotionPage[] = [];
+		let cursor: string | undefined = undefined;
+		let hasMore = true;
+
+		while (hasMore) {
+			const queryOptions: any = { database_id: databaseId };
+			if (sortField) {
+				queryOptions.sorts = [{ property: sortField, direction: 'descending' }];
+			}
+			if (cursor) {
+				queryOptions.start_cursor = cursor;
+			}
+
+			const response = await this.rateLimiter.execute(async () => {
+				return await this.client!.databases.query(queryOptions);
+			});
+
+			const pages = response.results.map((page: any) => this.transformNotionPage({ ...page, blocks: [] }));
+			allPages.push(...pages);
+
+			hasMore = response.has_more || false;
+			cursor = response.next_cursor || undefined;
+		}
+
+		return allPages;
 	}
 
 	async getPage(pageId: string): Promise<NotionPage> {
@@ -572,18 +541,21 @@ export class NotionService {
 		// Get existing blocks
 		const existingBlocks = await this.getPageBlocks(pageId);
 
-		// Delete existing blocks
-		for (const block of existingBlocks) {
-			await this.rateLimiter.execute(async () => {
-				try {
-					await this.client!.blocks.delete({ block_id: block.id });
-				} catch (error: any) {
-					// Ignore errors for blocks that don't exist
-					if (error.status !== 404) {
-						console.warn('Failed to delete block:', error);
+		// Delete existing blocks concurrently in batches to reduce API calls
+		const deleteBatchSize = 10;
+		for (let i = 0; i < existingBlocks.length; i += deleteBatchSize) {
+			const batch = existingBlocks.slice(i, i + deleteBatchSize);
+			await Promise.all(batch.map(block =>
+				this.rateLimiter.execute(async () => {
+					try {
+						await this.client!.blocks.delete({ block_id: block.id });
+					} catch (error: any) {
+						if (error.status !== 404) {
+							console.warn('Failed to delete block:', error);
+						}
 					}
-				}
-			});
+				})
+			));
 		}
 
 		// Add new blocks in batches
